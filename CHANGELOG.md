@@ -9,6 +9,8 @@ independently of the package. It is at `1` and has not changed.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-14
+
 ### Added
 
 - `llm-audit stack`: finds the AI-stack products a project runs (gateways,

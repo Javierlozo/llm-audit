@@ -286,7 +286,7 @@ fetches a different version from npm, and installs Semgrep if the runner lacks i
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: Javierlozo/llm-audit@v0.11.0
+- uses: Javierlozo/llm-audit@v0.12.0
   with:
     fail-on: error            # any (default) | error | warning | info | never
     # paths: src app          # default: .
