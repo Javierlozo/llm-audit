@@ -40,6 +40,7 @@ import { applySuppressions } from "./suppress.mjs";
 import { inGitHubActions, writeAnnotations, writeStepSummary } from "./github.mjs";
 import { renderLearnPage } from "./learn.mjs";
 import { LESSONS, groupFindings, fixPrompt } from "./lessons.mjs";
+import { DEFAULT_ASI_URL, REGISTRY_FORMAT, readDependencies, matchStack, stackLinks } from "./stack.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -61,7 +62,7 @@ function getVersion() {
   }
 }
 
-const KNOWN_SUBCOMMANDS = ["demo", "scan", "learn", "prompt", "init", "uninstall", "rules", "doctor"];
+const KNOWN_SUBCOMMANDS = ["demo", "scan", "stack", "learn", "prompt", "init", "uninstall", "rules", "doctor"];
 
 function levenshtein(a, b) {
   const m = a.length;
@@ -2407,6 +2408,142 @@ async function cmdDoctor() {
   process.exit(failures > 0 ? 1 : 0);
 }
 
+// ── stack ───────────────────────────────────────────────────────────────────
+// Which AI-stack products this project runs, from its own package files, and
+// which ASI Index notices apply to the versions it runs. The registry is
+// public and downloaded; the matching runs here and nothing is sent.
+async function cmdStack(args) {
+  let dir = ".";
+  let json = false;
+  let open = false;
+  let failOn = "never";
+  let registryArg = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "--json") json = true;
+    else if (a === "--open") open = true;
+    else if (a === "--fail-on") failOn = args[++i];
+    else if (a.startsWith("--fail-on=")) failOn = a.slice("--fail-on=".length);
+    else if (a === "--registry") registryArg = args[++i];
+    else if (a.startsWith("--registry=")) registryArg = a.slice("--registry=".length);
+    else if (a.startsWith("-")) {
+      process.stderr.write(`unknown flag for stack: ${a}\nrun \`llm-audit --help\` to see the stack flags.\n`);
+      process.exit(2);
+    } else dir = a;
+  }
+  if (!["never", "affected", "kev"].includes(failOn)) {
+    process.stderr.write(`--fail-on for stack takes never, affected or kev (got ${failOn}).\n`);
+    process.exit(2);
+  }
+  if (!existsSync(dir)) {
+    process.stderr.write(`no such folder: ${dir}\n`);
+    process.exit(2);
+  }
+
+  const { deps, sources } = readDependencies(dir);
+  if (sources.length === 0) {
+    process.stderr.write(
+      `No package files in ${resolve(dir)}. stack reads package.json and its lockfile (npm, pnpm, yarn),\nrequirements.txt, pyproject.toml, uv.lock, poetry.lock and Pipfile.lock.\n`
+    );
+    process.exit(2);
+  }
+
+  const base = (process.env.LLM_AUDIT_ASI_URL || DEFAULT_ASI_URL).replace(/\/$/, "");
+  const from = registryArg ?? `${base}/stack.json`;
+  let registry;
+  try {
+    if (/^https?:\/\//.test(from)) {
+      const res = await fetch(from, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(15000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      registry = await res.json();
+    } else {
+      registry = JSON.parse(readFileSync(from, "utf8"));
+    }
+  } catch (err) {
+    process.stderr.write(`Could not read the ASI Index registry from ${from}: ${err.message}\n`);
+    process.exit(2);
+  }
+  if (registry?.format !== REGISTRY_FORMAT || !Array.isArray(registry.products) || !Array.isArray(registry.notices)) {
+    process.stderr.write(`The registry at ${from} is not in a format this version reads (${REGISTRY_FORMAT}). Update llm-audit.\n`);
+    process.exit(2);
+  }
+
+  const matched = matchStack(registry, deps);
+  const links = matched.length ? stackLinks(registry.site || base, matched) : null;
+  const affected = matched.reduce((t, m) => t + m.affected.length, 0);
+  const kev = matched.reduce((t, m) => t + m.affected.filter((n) => n.kev).length, 0);
+  const code = (failOn === "affected" && affected > 0) || (failOn === "kev" && kev > 0) ? 1 : 0;
+
+  if (json) {
+    const out = {
+      schemaVersion: 1,
+      tool: "llm-audit",
+      version: getVersion(),
+      command: "stack",
+      sources,
+      registry: { format: registry.format, site: registry.site, products: registry.products.length, notices: registry.notices.length },
+      products: matched.map((m) => ({
+        slug: m.product.slug,
+        name: m.product.name,
+        url: m.product.url,
+        package: { ecosystem: m.dep.ecosystem, name: m.dep.name, version: m.dep.version, direct: m.dep.direct, source: m.dep.source },
+        affected: m.affected.map((n) => ({ number: n.number, cve: n.cve, ghsa: n.ghsa, severity: n.severity, cvss: n.cvss, kev: n.kev, summary: n.summary, fixed: n.fixed, url: n.url })),
+        unknown: m.unknown.map((n) => ({ number: n.number, cve: n.cve, ghsa: n.ghsa, severity: n.severity, kev: n.kev, affectedText: n.affectedText, url: n.url })),
+        clear: m.clear,
+      })),
+      links,
+    };
+    process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+    process.exit(code);
+  }
+
+  const w = (t = "") => process.stdout.write(t + "\n");
+  if (matched.length === 0) {
+    w(`No AI-stack products from the ASI Index registry in ${sources.join(", ")}.`);
+    w(`${c.dim}The registry lists ${registry.products.length} gateways, frameworks, model servers and MCP servers: ${base}/products${c.reset}`);
+    process.exit(0);
+  }
+  w(`${c.bold}${matched.length} AI-stack ${matched.length === 1 ? "product" : "products"} in this project${c.reset} ${c.dim}(read from ${sources.join(", ")})${c.reset}`);
+  w();
+  const sev = (n) => `${n.severity ?? "UNRATED"}${n.cvss != null ? ` ${Number(n.cvss).toFixed(1)}` : ""}`;
+  const id = (n) => n.cve ?? n.ghsa ?? `NOTICE ${String(n.number).padStart(4, "0")}`;
+  const SHOW = 5;
+  const clip = (t, n) => (t.length <= n ? t : t.slice(0, t.lastIndexOf(" ", n - 1) > n / 2 ? t.lastIndexOf(" ", n - 1) : n - 1) + "…");
+  for (const m of matched) {
+    const via = `${m.dep.ecosystem} ${m.dep.name}${m.dep.direct ? "" : ", indirect"}`;
+    w(`  ${c.bold}${m.product.name}${c.reset} ${m.dep.version ?? "(version not locked)"}  ${c.dim}${via}${c.reset}`);
+    if (m.affected.length) {
+      const k = m.affected.filter((n) => n.kev).length;
+      w(`    ${c.red}✗ ${m.affected.length} ${m.affected.length === 1 ? "notice applies" : "notices apply"} to this version${k ? `, ${k} known exploited` : ""}${c.reset}`);
+      for (const n of m.affected.slice(0, SHOW)) {
+        const tag = n.kev ? `${c.red}KEV${c.reset}  ` : "     ";
+        w(`      ${tag}${sev(n).padEnd(14)}${id(n).padEnd(21)}${clip(n.summary.replace(/\.$/, ""), 60)}`);
+        if (n.fixed) w(`      ${" ".repeat(19)}${c.dim}fixed in ${clip(n.fixed, 70)}${c.reset}`);
+      }
+      if (m.affected.length > SHOW) w(`      ${c.dim}and ${m.affected.length - SHOW} more on the web page below${c.reset}`);
+    }
+    if (m.unknown.length) {
+      w(
+        `    ${c.yellow}? ${m.unknown.length} to check${c.reset} ${c.dim}${m.dep.version ? "(their version ranges need reading)" : "(no exact version found: lock it to know)"}${c.reset}`
+      );
+    }
+    if (!m.affected.length && !m.unknown.length) {
+      w(`    ${c.green}✓ ${m.clear ? `clear of all ${m.clear} ${m.clear === 1 ? "notice" : "notices"}` : "no notices filed"}${c.reset}`);
+    }
+  }
+  w();
+  w(`Your stack on the web   ${links.web}`);
+  w(`Follow it in the app    ${links.app}`);
+  w(`${c.dim}Nothing about this project was sent: the ASI Index registry is public and the matching ran here.${c.reset}`);
+
+  if (open && !process.env.LLM_AUDIT_NO_BROWSER) {
+    const [cmd, cargs] =
+      process.platform === "darwin" ? ["open", [links.web]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", links.web]] : ["xdg-open", [links.web]];
+    spawnSync(cmd, cargs, { stdio: "ignore", timeout: 5000 });
+  }
+  process.exit(code);
+}
+
 function helpText({ withTitle = true } = {}) {
   const v = getVersion();
   // On a TTY the wordmark above already carries the name, version, and
@@ -2439,6 +2576,8 @@ USAGE
 COMMANDS
   demo [--open]                   Run the rule pack against bundled fixtures
   scan [paths...] [flags]         Run the rule pack against given paths (default: .)
+  stack [dir] [flags]             Find the AI-stack products this project runs and
+                                  the ASI Index notices for the versions it runs
   learn [--link]                  Open lessons for this project's last scan
                                   (or the lesson library if there is none);
                                   --link prints a shareable URL instead
@@ -2468,6 +2607,13 @@ SCAN FLAGS
   --json                          Emit findings as JSON (versioned envelope)
   --sarif                         Emit findings as SARIF 2.1.0 (GitHub Code Scanning)
   --html <file>                   Write a standalone HTML report you can share
+
+STACK FLAGS
+  --open                          Open your stack on asi.iberiatechsolutions.com
+  --json                          Emit the matches as JSON
+  --fail-on <never|affected|kev>  Exit 1 when a notice applies, or one is known
+                                  exploited (default: never)
+  --registry <url|file>           Read the registry from elsewhere (offline, tests)
 
 PROJECT POLICY
   .llm-audit.json                 Or an "llm-audit" key in package.json. Keys:
@@ -2514,6 +2660,9 @@ switch (sub) {
     break;
   case "init":
     await cmdInit(rest);
+    break;
+  case "stack":
+    await cmdStack(rest);
     break;
   case "rules":
     cmdRules(rest);

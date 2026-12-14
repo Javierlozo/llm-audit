@@ -209,6 +209,26 @@ The page is built by `node tools/build-site.mjs` and deployed by
 `.github/workflows/pages.yml`; to host it yourself, serve that file and point
 the CLI at it with `--learn-url <url>` or `LLM_AUDIT_LEARN_URL`.
 
+## Your AI stack: `llm-audit stack`
+
+`scan` finds flaws in the code you write. `stack` covers the code you run: it
+reads your package files (package.json with its npm, pnpm or yarn lockfile;
+requirements.txt, pyproject.toml, uv.lock, poetry.lock, Pipfile.lock), finds
+the AI-stack products in them, and lists the
+[ASI Index](https://asi.iberiatechsolutions.com) notices that apply to the
+exact versions you run, known exploited first.
+
+```bash
+npx llm-audit stack            # this folder
+npx llm-audit stack --open     # and open your stack on the web
+npx llm-audit stack --fail-on kev   # in CI: fail when a known-exploited flaw applies
+```
+
+It ends with two links: your stack on the ASI Index site, and one that follows
+these products in the ASI Index iPhone app, which alerts you when one of them
+is exploited. The registry is public and downloaded; the matching runs on your
+machine and nothing about your project is sent.
+
 ## Project policy
 
 ### Ignoring a finding, with a reason

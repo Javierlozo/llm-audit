@@ -9,6 +9,17 @@ independently of the package. It is at `1` and has not changed.
 
 ## [Unreleased]
 
+### Added
+
+- `llm-audit stack`: finds the AI-stack products a project runs (gateways,
+  frameworks, model servers, MCP servers and SDKs) in its own package files,
+  npm and PyPI, lockfiles first, and lists the ASI Index notices that apply to
+  the exact versions it runs, known exploited first. It prints a link to the
+  same list on asi.iberiatechsolutions.com and one that follows these products
+  in the ASI Index app. `--json`, `--open`, `--fail-on never|affected|kev` for
+  CI, `--registry` for offline use. The registry is public and downloaded; the
+  matching runs locally and nothing about the project is sent.
+
 ### Changed
 
 - The README has a "Contribute a rule" section, and CONTRIBUTING.md lists the
