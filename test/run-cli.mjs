@@ -103,7 +103,7 @@ check("--version prints the package version", () => {
 check("--help exits 0 and documents every subcommand", () => {
   const r = run(["--help"]);
   assertEqual(r.status, 0, "exit code");
-  for (const sub of ["scan", "init", "rules", "demo", "doctor"]) {
+  for (const sub of ["scan", "stack", "init", "rules", "demo", "doctor"]) {
     assert(r.stdout.includes(sub), `help text is missing '${sub}'`);
   }
 });
@@ -1192,6 +1192,121 @@ check("init does not escape the working directory", () => {
     for (const stray of [".husky", ".github", ".claude"]) {
       assert(!existsSync(join(dir, stray)), `init wrote ${stray} outside its cwd`);
     }
+  });
+});
+
+
+// ── stack ───────────────────────────────────────────────────────────────────
+// Offline: every test reads a registry file, never the network.
+
+const STACK_REGISTRY = {
+  format: "asi-index-stack/1",
+  site: "https://asi.example",
+  products: [
+    { slug: "litellm", name: "LiteLLM", kind: "AI gateway", url: "https://asi.example/products/litellm", packages: [{ ecosystem: "pypi", name: "litellm" }] },
+    { slug: "mcp-typescript-sdk", name: "MCP TypeScript SDK", kind: "MCP SDK", url: "https://asi.example/products/mcp-typescript-sdk", packages: [{ ecosystem: "npm", name: "@modelcontextprotocol/sdk" }] },
+    { slug: "langchain-core", name: "LangChain Core", kind: "LLM framework", url: "https://asi.example/products/langchain-core", packages: [{ ecosystem: "pypi", name: "langchain-core" }] },
+    { slug: "ollama-js", name: "Ollama JS", kind: "SDK", url: "https://asi.example/products/ollama-js", packages: [{ ecosystem: "npm", name: "ollama" }] },
+  ],
+  notices: [
+    { number: 1, product: "litellm", url: "u", cve: "CVE-1", ghsa: null, summary: "Auth bypass.", severity: "CRITICAL", cvss: 9.8, epss: null, kev: true, affectedText: "< 1.84.0", affected: [{ package: null, all: [{ op: "<", version: "1.84.0" }] }], fixed: "1.84.0", action: null, published: "2026-01-01" },
+    { number: 2, product: "litellm", url: "u", cve: "CVE-2", ghsa: null, summary: "Old flaw.", severity: "HIGH", cvss: 7.5, epss: null, kev: false, affectedText: "< 1.10.0", affected: [{ package: null, all: [{ op: "<", version: "1.10.0" }] }], fixed: "1.10.0", action: null, published: "2026-01-01" },
+    { number: 3, product: "mcp-typescript-sdk", url: "u", cve: null, ghsa: "GHSA-x", summary: "ReDoS.", severity: "HIGH", cvss: 8.7, epss: null, kev: false, affectedText: "@modelcontextprotocol/sdk >= 1.0.0, < 1.25.2", affected: [{ package: "@modelcontextprotocol/sdk", all: [{ op: ">=", version: "1.0.0" }, { op: "<", version: "1.25.2" }] }], fixed: "1.25.2", action: null, published: "2026-01-01" },
+    { number: 4, product: "langchain-core", url: "u", cve: "CVE-4", ghsa: null, summary: "Injection.", severity: "MEDIUM", cvss: 5.0, epss: null, kev: false, affectedText: "< 0.3.5", affected: [{ package: null, all: [{ op: "<", version: "0.3.5" }] }], fixed: "0.3.5", action: null, published: "2026-01-01" },
+  ],
+};
+
+function withStackProject(files, fn) {
+  return withTempDir((dir) => {
+    const reg = join(dir, "registry.json");
+    writeFileSync(reg, JSON.stringify(STACK_REGISTRY));
+    const proj = join(dir, "proj");
+    mkdirSync(proj);
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(proj, name), text);
+    return fn(proj, reg);
+  });
+}
+
+const stackJson = (proj, reg, extra = []) => {
+  const r = run(["stack", proj, "--registry", reg, "--json", ...extra]);
+  return { r, out: r.stdout ? JSON.parse(r.stdout) : null };
+};
+
+check("stack: reads requirements, package-lock and versions; sorts affected first", () => {
+  withStackProject(
+    {
+      "requirements.txt": "litellm==1.80.0\nlangchain_core>=0.3\nrequests==2.31.0\n",
+      "package.json": JSON.stringify({ dependencies: { "@modelcontextprotocol/sdk": "^1.10.0" } }),
+      "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/@modelcontextprotocol/sdk": { version: "1.30.0" } } }),
+    },
+    (proj, reg) => {
+      const { r, out } = stackJson(proj, reg);
+      assertEqual(r.status, 0, "exit code");
+      assertEqual(out.schemaVersion, 1, "schemaVersion");
+      const bySlug = Object.fromEntries(out.products.map((p) => [p.slug, p]));
+      assertEqual(out.products[0].slug, "litellm", "affected product first");
+      assertEqual(bySlug.litellm.affected.map((n) => n.number).join(","), "1", "litellm 1.80.0 is hit by notice 1 only");
+      assertEqual(bySlug.litellm.clear, 1, "litellm is clear of notice 2");
+      assertEqual(bySlug["mcp-typescript-sdk"].package.version, "1.30.0", "the lockfile version wins over the manifest range");
+      assertEqual(bySlug["mcp-typescript-sdk"].affected.length, 0, "1.30.0 is past the fix");
+      assertEqual(bySlug["langchain-core"].package.version, null, "a range is not a version");
+      assertEqual(bySlug["langchain-core"].unknown.length, 1, "no version: the notice is to check");
+      assert(out.links.web === "https://asi.example/stack?p=litellm@1.80.0,langchain-core,mcp-typescript-sdk@1.30.0", `web link: ${out.links.web}`);
+      assert(out.links.app.startsWith("asiindex://stack?p=litellm,"), "app link");
+    }
+  );
+});
+
+check("stack: reads pnpm, yarn and uv lockfiles", () => {
+  withStackProject(
+    {
+      "package.json": JSON.stringify({ dependencies: { ollama: "*" } }),
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n\npackages:\n\n  '@modelcontextprotocol/sdk@1.20.0':\n    resolution: {integrity: sha512-x}\n",
+      "yarn.lock": '"ollama@^0.5.0":\n  version "0.5.9"\n  resolved "https://x"\n',
+      "uv.lock": 'version = 1\n\n[[package]]\nname = "LiteLLM"\nversion = "1.90.1"\nsource = { registry = "https://pypi.org/simple" }\n',
+    },
+    (proj, reg) => {
+      const { out } = stackJson(proj, reg);
+      const v = Object.fromEntries(out.products.map((p) => [p.slug, p.package.version]));
+      assertEqual(v["mcp-typescript-sdk"], "1.20.0", "pnpm v9 version");
+      assertEqual(v["ollama-js"], "0.5.9", "yarn version");
+      assertEqual(v.litellm, "1.90.1", "uv.lock version, name folded");
+      const sdk = out.products.find((p) => p.slug === "mcp-typescript-sdk");
+      assertEqual(sdk.affected.length, 1, "a range naming its own package applies");
+    }
+  );
+});
+
+check("stack: --fail-on affected and kev exit 1 only when they hold", () => {
+  withStackProject({ "requirements.txt": "litellm==1.80.0\n" }, (proj, reg) => {
+    assertEqual(run(["stack", proj, "--registry", reg]).status, 0, "default never fails");
+    assertEqual(run(["stack", proj, "--registry", reg, "--fail-on", "affected"]).status, 1, "affected");
+    assertEqual(run(["stack", proj, "--registry", reg, "--fail-on=kev"]).status, 1, "kev");
+  });
+  withStackProject({ "requirements.txt": "litellm==1.85.0\n" }, (proj, reg) => {
+    assertEqual(run(["stack", proj, "--registry", reg, "--fail-on", "affected"]).status, 0, "clear version passes");
+  });
+});
+
+check("stack: human output names the product, the version and the links", () => {
+  withStackProject({ "requirements.txt": "litellm==1.80.0\n" }, (proj, reg) => {
+    const r = run(["stack", proj, "--registry", reg]);
+    assert(r.stdout.includes("LiteLLM 1.80.0"), "product and version");
+    assert(r.stdout.includes("1 notice applies"), "count");
+    assert(r.stdout.includes("KEV"), "KEV tag");
+    assert(r.stdout.includes("https://asi.example/stack?p=litellm@1.80.0"), "web link");
+    assert(r.stdout.includes("Nothing about this project was sent"), "privacy line");
+  });
+});
+
+check("stack: usage errors exit 2", () => {
+  withStackProject({}, (proj, reg) => {
+    assertEqual(run(["stack", proj, "--registry", reg]).status, 2, "no package files");
+    writeFileSync(join(proj, "requirements.txt"), "litellm==1.0\n");
+    writeFileSync(reg, JSON.stringify({ format: "something-else/9" }));
+    assertEqual(run(["stack", proj, "--registry", reg]).status, 2, "unknown registry format");
+    assertEqual(run(["stack", proj, "--registry", reg, "--fail-on", "maybe"]).status, 2, "bad --fail-on");
+    assertEqual(run(["stack", proj, "--bogus"]).status, 2, "unknown flag");
   });
 });
 
